@@ -1,0 +1,375 @@
+# The native half, built from source on every platform it ships for, and then
+# proved: each job runs the package's own tests against what it just built —
+# real crashes, real reports — before anything is kept.
+#
+# It runs on two occasions only: by hand (workflow_dispatch), to prove a
+# branch, and on a pushed tag `native-v<version>`, which also publishes. Not
+# on every pull request or push: nine jobs building Crashpad from source are
+# too much to spend on a change that does not touch the native half.
+#
+#   gh workflow run native.yml --ref <branch>   # build and test
+#   git push origin native-v<version>           # ...and publish
+#
+# A tag's archives go to a draft release, with the command that records their
+# digests in native/artifacts.lock.json. The lock is updated by hand from that
+# command and released with the package, so a digest is never trusted that
+# nobody looked at. **The draft has to be published by hand too**, before the
+# package: a draft's files are private, and every download from it fails.
+#
+# The tag must be `native-v` + the lock's `artifacts`, which names the
+# archives and fills the release URL the lock downloads from; the release job
+# refuses a tag that does not match.
+#
+# The glibc floor of a Linux archive is the glibc it was built against, which
+# is why the Linux jobs run on the oldest runners there are.
+name: native
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['native-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, flutter-git: true }
+          - { target: windows-x64, runner: windows-2022 }
+          - { target: windows-arm64, runner: windows-11-arm, flutter-git: true }
+          - { target: macos-universal, runner: macos-14 }
+    steps:
+      - uses: actions/checkout@v7
+
+      # macos-14 defaults to Xcode 15.4, whose clang rejects `-std=c++23` that
+      # mini_chromium builds with; the newest stable Xcode on the image has a
+      # clang that accepts it.
+      - name: Select the newest Xcode
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Read the pinned Flutter version
+        id: fvm
+        shell: bash
+        run: echo "version=$(jq -r .flutter .fvmrc)" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        if: ${{ !matrix.flutter-git }}
+        with:
+          flutter-version: ${{ steps.fvm.outputs.version }}
+          cache: true
+
+      # Flutter publishes no SDK archive for Windows on Arm or for Linux on
+      # Arm, so the action finds nothing to install there. A checkout of the
+      # release tag is the same SDK; precache fetches what the archive would
+      # have carried, sky_engine among it, without which nothing that depends
+      # on Flutter resolves.
+      - name: Flutter, from its release tag
+        if: matrix.flutter-git
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "${{ steps.fvm.outputs.version }}" \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/flutter/bin/flutter" precache \
+            --${{ runner.os == 'Windows' && 'windows' || 'linux' }}
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+
+      # That Flutter's Dart is x64 — "does not support Windows Arm64, falling
+      # back to Windows x64" — and an emulated x64 process cannot load the
+      # arm64 library under test. The tests run on the same Dart release,
+      # native.
+      - name: Dart for arm64, for the tests
+        if: matrix.target == 'windows-arm64'
+        shell: bash
+        run: |
+          version=$(dart --version 2>&1 | sed -E 's/.*version: ([0-9.]+).*/\1/')
+          curl -fsSL -o "$RUNNER_TEMP/dart.zip" \
+            "https://storage.googleapis.com/dart-archive/channels/stable/release/$version/sdk/dartsdk-windows-arm64-release.zip"
+          unzip -q "$RUNNER_TEMP/dart.zip" -d "$RUNNER_TEMP/dart-arm64"
+          echo "TEST_DART=$RUNNER_TEMP/dart-arm64/dart-sdk/bin/dart.exe" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/dart-arm64/dart-sdk/bin/dart.exe" --version
+
+      # mise.toml's minor, which tool/build_native.dart runs Crashpad's build
+      # scripts with on a developer's machine too.
+      - name: Read the pinned Python
+        id: python
+        shell: bash
+        run: echo "version=$(bash tool/mise_pin.sh python | cut -d. -f1,2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.python.outputs.version }}
+
+      # Crashpad's libcurl upload transport needs the headers to build; at run
+      # time it dlopens libcurl, so the archive does not depend on it.
+      #
+      # Clang comes from apt.llvm.org: 22.04's own is 14, which rejects the
+      # `-std=c++23` mini_chromium builds with (17 is the first to accept the
+      # spelling). mini_chromium runs whichever `clang` is first on PATH. The
+      # runner stays 22.04 for its glibc, which is the archive's floor.
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev zlib1g-dev \
+            ninja-build libgtk-3-dev xvfb
+          curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          /usr/lib/llvm-18/bin/clang --version
+
+      - name: Build the native half
+        shell: bash
+        run: |
+          dart pub get
+          dart run tool/build_native.dart --target ${{ matrix.target }} --install \
+            --out dist
+
+      - name: Package tests against it
+        shell: bash
+        run: '"${TEST_DART:-dart}" test'
+
+      - name: Example, headless crash
+        if: runner.os == 'Linux'
+        working-directory: example
+        run: |
+          flutter build linux --release
+          bundle=build/linux/$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')/release/bundle
+          test -x "$bundle/lib/crashpad_handler"
+          db=$(mktemp -d)
+          xvfb-run -a "$bundle/fl_crashpad_example" --database="$db" --crash=segfault || true
+          for i in $(seq 1 100); do
+            ls "$db"/*/*.dmp >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          ls -la "$db"/*/*.dmp
+
+      # The Windows database keeps every report in reports/, not by state.
+      #
+      # x64 only. On Arm the Flutter tool is the x64 fallback above, and
+      # `flutter build windows` builds for the architecture the tool runs as:
+      # an x64 app, which needs the windows-x64 build, not this job's. The
+      # arm64 library and handler are proved by the package tests above, run
+      # native.
+      - name: Example, headless crash
+        if: matrix.target == 'windows-x64'
+        working-directory: example
+        shell: bash
+        run: |
+          flutter build windows --release
+          exe=$(find build/windows -path '*/runner/Release/fl_crashpad_example.exe')
+          bundle=$(dirname "$exe")
+          test -f "$bundle/crashpad_handler.exe"
+          test -f "$bundle/crashpad_wer.dll"
+          # The app is given a Windows path; the shell globs the POSIX one.
+          db=$(mktemp -d)
+          "$exe" --database="$(cygpath -w "$db")" --crash=segfault || true
+          for i in $(seq 1 100); do
+            ls "$db"/reports/*.dmp >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          ls -la "$db"/reports/*.dmp
+
+      - name: Example, macOS build
+        if: runner.os == 'macOS'
+        working-directory: example
+        run: |
+          flutter build macos --release
+          app=build/macos/Build/Products/Release/fl_crashpad_example.app
+          handler="$app/Contents/Frameworks/fl_crashpad.framework/Versions/A/Helpers/crashpad_handler"
+          test -x "$handler"
+          lipo -archs "$handler"
+          codesign --verify --strict --deep "$app"
+
+      # Read by `release` in this run and nothing else, so kept one day —
+      # enough to re-run failed jobs — rather than GitHub's ninety: Actions
+      # storage is billed in GB-hours across the whole organisation, and
+      # once a month's allowance is spent every upload everywhere fails.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Android and iOS, whose archives hold only libraries (see
+  # lib/src/build/native_artifacts.dart). Android builds on Linux with the
+  # runner's NDK, for both ABIs; x64 is then proved on an emulator by
+  # tool/android_e2e.dart — real crashes, sanitised, and sent. iOS builds on
+  # a Mac; its end-to-end run is still to be written and done on one.
+  mobile:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: android-x64, runner: ubuntu-22.04, e2e: true }
+          - { target: android-arm64, runner: ubuntu-22.04 }
+          - { target: ios-arm64, runner: macos-14 }
+          - { target: ios-simulator, runner: macos-14 }
+    steps:
+      - uses: actions/checkout@v7
+
+      # macos-14 defaults to Xcode 15.4, whose clang rejects `-std=c++23` that
+      # mini_chromium builds with; the newest stable Xcode on the image has a
+      # clang that accepts it.
+      - name: Select the newest Xcode
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Read the pinned Flutter version
+        id: fvm
+        shell: bash
+        run: echo "version=$(jq -r .flutter .fvmrc)" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.fvm.outputs.version }}
+          cache: true
+
+      # mise.toml's minor, which tool/build_native.dart runs Crashpad's build
+      # scripts with on a developer's machine too.
+      - name: Read the pinned Python
+        id: python
+        shell: bash
+        run: echo "version=$(bash tool/mise_pin.sh python | cut -d. -f1,2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.python.outputs.version }}
+
+      # The runner's default JDK is 11, and the Android Gradle plugin the
+      # example's Flutter generates needs 17.
+      - name: Read the pinned JDK
+        id: java
+        if: runner.os == 'Linux'
+        run: echo "major=$(bash tool/mise_pin.sh java | sed 's/^temurin-//' | cut -d. -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v6
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: ${{ steps.java.outputs.major }}
+
+      - name: Build the native half
+        shell: bash
+        run: |
+          dart pub get
+          # The runner's newest NDK; build_native.dart otherwise looks under
+          # ANDROID_HOME itself.
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          fi
+          dart run tool/build_native.dart --target ${{ matrix.target }} --install \
+            --out dist
+
+      - name: Example, Android build
+        if: startsWith(matrix.target, 'android')
+        working-directory: example
+        run: |
+          flutter build apk --release \
+            --target-platform ${{ matrix.target }}
+          unzip -l build/app/outputs/flutter-apk/app-release.apk \
+            | grep -E 'libfl_crashpad_native.so|libcrashpad_handler_trampoline.so'
+
+      - name: Enable KVM
+        if: matrix.e2e
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Android end to end, on an emulator
+        if: matrix.e2e
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: dart run tool/android_e2e.dart
+
+      - name: Example, iOS build
+        if: startsWith(matrix.target, 'ios')
+        working-directory: example
+        run: |
+          if [ "${{ matrix.target }}" = ios-simulator ]; then
+            flutter build ios --simulator --debug
+            app=build/ios/iphonesimulator/Runner.app
+          else
+            flutter build ios --release --no-codesign
+            app=build/ios/iphoneos/Runner.app
+          fi
+          find "$app/Frameworks" -maxdepth 2 -name 'fl_crashpad_native*' | grep .
+
+      # Kept one day, like the desktop archives above.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/native-v')
+    needs: [build, mobile]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The lock downloads from native-v<artifacts>, so archives released
+      # under any other tag would never be found.
+      - name: The tag is the lock's version
+        run: |
+          expected="${GITHUB_REF_NAME#native-v}"
+          for file in dist/*.tar.gz; do
+            case "$(basename "$file")" in
+              "fl_crashpad-native-$expected-"*) ;;
+              *) echo "::error::$file is not version $expected; tag native-v<artifacts in the lock>"
+                 exit 1 ;;
+            esac
+          done
+
+      - name: Digests, and the command that records them
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          {
+            echo '1. **Publish this release.** Until then its files are private,'
+            echo '   and every download the lock makes from it fails.'
+            echo '2. Record the digests in the lock, commit, and publish the package:'
+            echo
+            echo '```sh'
+            printf 'dart run tool/update_lock.dart'
+            while read -r digest file; do
+              target=$(echo "$file" | sed -E 's/^fl_crashpad-native-[^-]+-(.*)\.tar\.gz$/\1/')
+              printf ' \\\n  %s=%s' "$target" "$digest"
+            done < SHA256SUMS
+            echo
+            echo '```'
+          } > ../NOTES.md
+          cat ../NOTES.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          body_path: NOTES.md
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
