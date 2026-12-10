@@ -1,13 +1,21 @@
 # `lints`, not `flutter_lints`: nothing in lib/ may import Flutter (see the
 # pubspec), and a ruleset that assumes it would be the first step back.
+# Run as `fvm dart analyze --fatal-infos lib test hook bin tool` (tool/check.sh).
 include: package:lints/recommended.yaml
 
 analyzer:
   exclude:
     - build/**
+  language:
+    strict-casts: true
+    strict-raw-types: true
+    strict-inference: true
 
 linter:
   rules:
     # archive 4 made extractArchiveToDisk asynchronous; an un-awaited call
     # unpacked one file of a release and reported success.
-    - unawaited_futures
+    unawaited_futures: true
+    # TODO(2026-12-10): turn on once lib/src's 124 undocumented public
+    # members (mostly the FFI bindings and the artifact cache) have doc comments.
+    # public_member_api_docs: true

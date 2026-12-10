@@ -27,6 +27,8 @@ python = "3.12.15"
 # same major.
 java = "temurin-17.0.20+101"
 
+# Secret scan run by the pre-commit hook and, through secrets.yml, in CI.
+"aqua:trufflesecurity/trufflehog" = "3.100.1"
 # Not published for Windows as a binary; there it is `pip install pre-commit`.
 "aqua:pre-commit/pre-commit" = { version = "4.7.0", os = ["unix"] }
 
