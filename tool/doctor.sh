@@ -96,11 +96,13 @@ case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
 
 # --- This repository ----------------------------------------------------------
 
-# This repository installs the commit hook only: there is no pre-push stage.
+# The commit-msg hook too: the commit convention is checked there.
 hooks_installed() {
-  local dir
+  local dir hook
   dir=$(git rev-parse --git-path hooks) || return 1
-  grep -q pre-commit "$dir/pre-commit" 2> /dev/null
+  for hook in pre-commit pre-push commit-msg; do
+    grep -q pre-commit "$dir/$hook" 2> /dev/null || return 1
+  done
 }
 
 flutter_pin=$(sed -n 's/.*"flutter": *"\([^"]*\)".*/\1/p' .fvmrc)
@@ -120,7 +122,9 @@ if [ "$windows" = 1 ]; then
 else
   pin 1 aqua:pre-commit/pre-commit pre-commit
 fi
-check 1 'hooks installed' 'pre-commit install' hooks_installed
+pin 1 aqua:trufflesecurity/trufflehog trufflehog
+check 1 'hooks installed' \
+  'pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commit-msg' hooks_installed
 
 # tool/build_native.dart: Crashpad's build, which the tests need in the cache.
 section 'building the native half (tool/build_native.dart)'

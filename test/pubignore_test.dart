@@ -25,7 +25,12 @@ void main() {
       'bin',
     ]);
     expect(tracked.exitCode, 0, reason: '${tracked.stderr}');
-    final paths = (tracked.stdout as String).trim();
+    // The agent notes beside the code are the one file kept out on purpose.
+    final paths = (tracked.stdout as String)
+        .trim()
+        .split('\n')
+        .where((path) => !path.endsWith('/CLAUDE.md'))
+        .join('\n');
     expect(paths, contains('lib/src/build/'));
 
     final scratch = await Directory.systemTemp.createTemp('pubignore');

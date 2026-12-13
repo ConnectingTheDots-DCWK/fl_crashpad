@@ -16,6 +16,8 @@
 CLAUDE.md
 doc/
 .github/
+.claude/
+.editorconfig
 .pre-commit-config.yaml
 example/build/
 example/.dart_tool/
@@ -27,3 +29,7 @@ mise.toml
 mise.lock
 doctor.sh
 mise_pin.sh
+
+# The hooks' and CI's scripts.
+/tool/check.sh
+/tool/hook.sh

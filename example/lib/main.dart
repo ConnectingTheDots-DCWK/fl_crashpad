@@ -282,7 +282,7 @@ class _HomePageState extends State<HomePage> {
                         ReportPage(report: report, database: _reports),
                   ),
                 );
-                _refresh();
+                await _refresh();
               },
               title: Text(report.id),
               subtitle: Text(
